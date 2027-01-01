@@ -27,7 +27,7 @@ create index if not exists signin_attempts_visitor on signin_attempts (visitor, 
 `;
 
 export async function connect() {
-  const db = new pg.Client({ connectionString: process.env.DATABASE_URL, connectionTimeoutMillis: 8000, query_timeout: 8000 });
+  const db = new pg.Client({ connectionString: process.env.DATABASE_URL.trim(), connectionTimeoutMillis: 8000, query_timeout: 8000 });
   db.on('error', () => {});
   await db.connect();
   return db;

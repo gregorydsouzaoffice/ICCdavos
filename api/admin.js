@@ -12,11 +12,16 @@ const json = (status, body, cookie) => {
   return Response.json(body, { status, headers });
 };
 const same = (a, b) => timingSafeEqual(createHash('sha256').update(a).digest(), createHash('sha256').update(b).digest());
-const ready = () => (process.env.ADMIN_PASSWORD || '').length >= 12 && Boolean(process.env.DATABASE_URL);
+const secret = () => (process.env.ADMIN_PASSWORD || '').trim();
+// Names what is not set up yet, never its value.
+const problems = () => [
+  !process.env.DATABASE_URL && 'DATABASE_URL is missing',
+  !secret() ? 'ADMIN_PASSWORD is missing' : secret().length < 12 && 'ADMIN_PASSWORD is shorter than 12 characters'
+].filter(Boolean);
 
 let key, keyFor; // the signing key comes from the password, and is worked out once
 const sign = text => {
-  const password = process.env.ADMIN_PASSWORD;
+  const password = secret();
   if (keyFor !== password) { key = scryptSync(password, 'icc-davos-admin', 32); keyFor = password; }
   return createHmac('sha256', key).update(text).digest('hex');
 };
@@ -34,7 +39,7 @@ async function withDb(work) {
 }
 
 export async function GET(request) {
-  if (!ready()) return json(503, { error: 'setup' });
+  if (problems().length) return json(503, { error: 'setup', problems: problems() });
   if (!signedIn(request)) return json(401, { error: 'signin' });
   return withDb(async db => {
     const { rows } = await query(db, `select id::int, created_at, form, name, organization, country, email, phone, session, email_status, review_status, notes from submissions order by id desc limit ${ROWS}`);
@@ -44,7 +49,7 @@ export async function GET(request) {
 
 export async function POST(request) {
   if (!sameOrigin(request)) return json(403, { error: 'origin' });
-  if (!ready()) return json(503, { error: 'setup' });
+  if (problems().length) return json(503, { error: 'setup', problems: problems() });
   let data;
   try {
     const raw = await request.text();
@@ -85,7 +90,7 @@ function signIn(request, password) {
     await db.query('insert into signin_attempts (visitor) values ($1)', [visitor]);
     const { rows } = await db.query('select count(*)::int as tries from signin_attempts where visitor = $1', [visitor]);
     if (rows[0].tries > TRIES) return json(429, { error: 'wait' });
-    if (password.length > 500 || !same(password, process.env.ADMIN_PASSWORD)) return json(401, { error: 'password' });
+    if (password.length > 500 || !same(password.trim(), secret())) return json(401, { error: 'password' });
     await db.query('delete from signin_attempts where visitor = $1', [visitor]);
     const until = String(Date.now() + HOURS * 3600e3);
     return json(200, { ok: true }, `${until}.${sign('session' + until)}`);

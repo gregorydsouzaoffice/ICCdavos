@@ -18,6 +18,7 @@ async function ask(body) {
   try { r = await fetch('/api/admin', body ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : {}); }
   catch { throw 'offline'; }
   const data = await r.json().catch(() => ({}));
+  if (data.error === 'setup' && data.problems) WHY.setup = `This page is not set up yet: ${data.problems.join(', and ')}. Fix it in Vercel under Settings, Environment Variables, then redeploy.`;
   if (!r.ok) throw data.error || 'unknown';
   return data;
 }

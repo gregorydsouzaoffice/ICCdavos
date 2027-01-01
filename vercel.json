@@ -1,9 +1,13 @@
 {
+  "regions": ["sin1"],
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "framework": null,
   "functions": {
     "api/submit.js": {
       "maxDuration": 30
+    },
+    "api/admin.js": {
+      "maxDuration": 20
     }
   },
   "headers": [
@@ -21,6 +25,19 @@
         {
           "key": "Referrer-Policy",
           "value": "strict-origin-when-cross-origin"
+        }
+      ]
+    },
+    {
+      "source": "/admin",
+      "headers": [
+        {
+          "key": "X-Robots-Tag",
+          "value": "noindex, nofollow"
+        },
+        {
+          "key": "Referrer-Policy",
+          "value": "no-referrer"
         }
       ]
     },

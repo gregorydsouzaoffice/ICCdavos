@@ -1,11 +1,13 @@
-// Receives both website forms and emails each entry to the ICC Davos team.
+// Receives both website forms, saves each entry, and emails it to the ICC Davos team.
 // Settings (Vercel > Project > Settings > Environment Variables):
-//   SMTP_USER  mailbox that sends the emails            (required)
-//   SMTP_PASS  its app password                         (required)
+//   DATABASE_URL  Neon connection string, to save entries
+//   SMTP_USER  mailbox that sends the emails
+//   SMTP_PASS  its app password
 //   SMTP_HOST  default smtp.gmail.com
 //   SMTP_PORT  default 465
 //   MAIL_TO    default ankit@mmcconvert.com, shanu@mmcconvert.com
 import nodemailer from 'nodemailer';
+import { connect, query, sameOrigin } from './_lib.js';
 
 const SUBJECTS = {
   attend: 'ICC Davos Attendance Form Submitted',
@@ -21,9 +23,7 @@ const FIELDS = { name: 120, organization: 160, country: 80, email: 160, phone: 3
 const reply = (status, error) => Response.json(error ? { ok: false, error } : { ok: true }, { status });
 
 export async function POST(request) {
-  const origin = request.headers.get('origin');
-  const host = request.headers.get('x-forwarded-host') || request.headers.get('host');
-  try { if (!origin || new URL(origin).host !== host) return reply(403, 'origin'); } catch { return reply(403, 'origin'); }
+  if (!sameOrigin(request)) return reply(403, 'origin');
 
   let data;
   try {
@@ -42,23 +42,72 @@ export async function POST(request) {
   if (!subject || !SESSIONS.includes(data.session)) return reply(400, 'session');
   if (!/^[^\s@<>,;"]+@[^\s@<>,;"]+\.[^\s@<>,;"]+$/.test(entry.email)) return reply(400, 'email');
 
-  const { SMTP_USER, SMTP_PASS, SMTP_HOST = 'smtp.gmail.com', SMTP_PORT = '465', MAIL_TO = 'ankit@mmcconvert.com, shanu@mmcconvert.com' } = process.env;
-  if (!SMTP_USER || !SMTP_PASS) { console.error('Form email is not set up: add SMTP_USER and SMTP_PASS'); return reply(503, 'setup'); }
+  const { DATABASE_URL, SMTP_USER, SMTP_PASS } = process.env;
+  const canMail = Boolean(SMTP_USER && SMTP_PASS);
+  if (!DATABASE_URL && !canMail) { console.error('Forms are not set up: add DATABASE_URL, or SMTP_USER and SMTP_PASS'); return reply(503, 'setup'); }
 
-  const port = Number(SMTP_PORT);
-  const mailer = nodemailer.createTransport({
-    host: SMTP_HOST, port, secure: port === 465, requireTLS: port !== 465,
-    auth: { user: SMTP_USER, pass: SMTP_PASS },
-    connectionTimeout: 10000, greetingTimeout: 10000, socketTimeout: 15000
-  });
+  const row = { form: data.form, ...entry, session: data.session };
+  let db = null, id = null, mailed = false;
   try {
-    await mailer.sendMail({
-      from: { name: 'ICC Davos website', address: SMTP_USER }, to: MAIL_TO, replyTo: entry.email, subject,
-      text: [
-        `Name : ${entry.name}`, `Organization Name : ${entry.organization}`, `Country : ${entry.country}`,
-        `Email : ${entry.email}`, `Phone Number : ${entry.phone}`, `Name of Interested Session : ${data.session}`
-      ].join('\n\n')
-    });
-  } catch (e) { console.error('Form email failed:', e.code || 'unknown', e.responseCode || ''); return reply(502, 'mail'); }
-  return reply(200);
+    // 1. Save the entry first, so a failed email loses nothing.
+    if (DATABASE_URL) {
+      try {
+        db = await connect();
+        const saved = await save(db, row);
+        id = saved.rows[0].id;
+      } catch (e) { console.error('Saving the entry failed:', e.code || 'unknown'); }
+    }
+    // 2. Email it to the team.
+    if (canMail) {
+      const mailer = transport();
+      try { await send(mailer, row); mailed = true; }
+      catch (e) { console.error('Form email failed:', e.code || 'unknown', e.responseCode || ''); }
+      if (id) {
+        try {
+          await db.query('update submissions set email_status = $1 where id = $2', [mailed ? 'sent' : 'failed', id]);
+          if (mailed) await resend(db, mailer);
+        } catch (e) { console.error('Updating the email status failed:', e.code || 'unknown'); }
+      }
+    }
+  } finally { if (db) await db.end().catch(() => {}); }
+  return id || mailed ? reply(200) : reply(502, 'failed');
+}
+
+const save = (db, row) => query(db,
+  'insert into submissions (form, name, organization, country, email, phone, session) values ($1, $2, $3, $4, $5, $6, $7) returning id',
+  [row.form, row.name, row.organization, row.country, row.email, row.phone, row.session]);
+
+function transport() {
+  const { SMTP_USER: user, SMTP_PASS: pass, SMTP_HOST: host = 'smtp.gmail.com', SMTP_PORT = '465' } = process.env;
+  const port = Number(SMTP_PORT);
+  return nodemailer.createTransport({
+    host, port, secure: port === 465, requireTLS: port !== 465, auth: { user, pass },
+    connectionTimeout: 6000, greetingTimeout: 6000, socketTimeout: 8000
+  });
+}
+
+function send(mailer, row) {
+  return mailer.sendMail({
+    from: { name: 'ICC Davos website', address: process.env.SMTP_USER },
+    to: process.env.MAIL_TO || 'ankit@mmcconvert.com, shanu@mmcconvert.com',
+    replyTo: row.email, subject: SUBJECTS[row.form],
+    text: [
+      `Name : ${row.name}`, `Organization Name : ${row.organization}`, `Country : ${row.country}`,
+      `Email : ${row.email}`, `Phone Number : ${row.phone}`, `Name of Interested Session : ${row.session}`
+    ].join('\n\n')
+  });
+}
+
+// Once email works again, send up to two earlier entries whose email failed or never went out.
+// The row lock stops two visitors' requests from sending the same one.
+async function resend(db, mailer) {
+  await db.query('begin');
+  try {
+    const { rows } = await db.query("select * from submissions where email_status = 'failed' or (email_status = 'pending' and created_at < now() - interval '2 minutes') order by id limit 2 for update skip locked");
+    for (const row of rows) {
+      await send(mailer, row);
+      await db.query("update submissions set email_status = 'sent' where id = $1", [row.id]);
+    }
+  } catch (e) { console.error('Resending an earlier email failed:', e.code || 'unknown'); }
+  await db.query('commit');
 }
